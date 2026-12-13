@@ -301,7 +301,7 @@ python compute_nbo_train_stats.py \
 
 `v2_spectra_infer.py` loads the four SENK response checkpoints (H<sub>ii</sub>, H<sub>ij</sub>, dipole derivative, and polarizability derivative) and generates IR/Raman spectra with diagnostic plots.
 
-Recommended SENK-EP inference:
+For routine predictions, use SENK with ENK enabled and EP disabled. For challenging local electronic environments, the optional `--ep` flag enables Hessian-only GSC by default.
 
 ```bash
 python v2_spectra_infer.py \
