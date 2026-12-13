@@ -44,7 +44,7 @@ Usage examples:
       --dd_ckpt   "checkpoints/ENK on/dedipole/qme14s/best.pt" --dd_mode  equiformer_v2_enk \\
       --dp_ckpt   "checkpoints/ENK on/depolar/qme14s/best.pt"  --dp_mode  equiformer_v2_enk
 
-  # EP cascade mode (ENK + Electron Prior + NBO-GSC, recommended)
+  # Optional EP cascade (ENK + Electron Prior + NBO-GSC)
   python v2_spectra_infer.py --xyz examples/ethanol.xyz --ep --gpu 0
 
   # NOTE: ENK on/off dual-curve comparison is ALWAYS produced in single-molecule
@@ -87,7 +87,7 @@ from detanet_nets.spectra_simulator import (
     Lorenz_broadening,
 )
 from nbo_spectral_calibration import NBOGuidedCalibrator, _extract_nbo_from_model
-from ep_canonical_defaults import apply_canonical_ep_defaults
+from ep_canonical_defaults import GSC_PROFILES, apply_canonical_ep_defaults, apply_gsc_profile
 
 # Element table
 _ELEMENTS = [
@@ -1685,6 +1685,9 @@ def generate_spectrum(
     nbo_calibrator: Optional[NBOGuidedCalibrator] = None,
     gsc_branches: Optional[set] = None,
     return_internal: bool = False,
+    max_neighbors: int = 64,
+    gsc_mode_scale: Optional[float] = None,
+    fixed_ep_gate: bool = False,
 ) -> dict:
     """
     Self-trained four-weight spectrum generation (end-to-end skeleton + real-time NBO generation).
@@ -1698,7 +1701,7 @@ def generate_spectrum(
     """
     pos_dev = pos.to(device)
     z_dev = z.to(device)
-    edge_index = radius_graph(x=pos_dev, r=radius, batch=None, max_num_neighbors=1000)
+    edge_index = radius_graph(x=pos_dev, r=radius, batch=None, max_num_neighbors=max_neighbors)
 
 # End-to-end skeleton generation
     # Generate the skeleton when any model enables EP; otherwise data=None (no extra overhead)
@@ -1720,7 +1723,7 @@ def generate_spectrum(
     _ep_gate_scale = 1.0
     _saved_gates = {}
     _enk_ood_score = None  # per-atom OOD score from ENK Kalman gain
-    if _any_ep:
+    if _any_ep and not fixed_ep_gate:
         # Step 1: only Hii has definitely been forward-passed here.  Avoid
         # reading stale Hij/dd/dp gains from a previous molecule; GSC collects
         # all branches again after their current forward passes.
@@ -1810,7 +1813,7 @@ def generate_spectrum(
 
     _gsc_enk_context = {}
     _gsc_enk_ood_score = _enk_ood_score
-    _gsc_requested = set(gsc_branches) if gsc_branches else {"hij", "dd", "dp"}
+    _gsc_requested = set(gsc_branches) if gsc_branches is not None else {"hij", "dd", "dp"}
     if _any_ep:
         _gsc_context_models = []
         if "hii" in _gsc_requested:
@@ -1853,10 +1856,13 @@ def generate_spectrum(
                     pre_freq, pre_modes = hessfreq(
                         Hi=Hi, Hij=Hij, masses=masses,
                         edge_index=edge_index, normal=False,
-                        linear=linear, scale=scale,
+                        linear=linear, scale=scale if gsc_mode_scale is None else gsc_mode_scale, pos=pos_dev,
                     )
-                    if freq_scale_factor != 1.0:
+                    if gsc_mode_scale is None and freq_scale_factor != 1.0:
                         pre_freq = pre_freq * freq_scale_factor
+                    # Use the same positive modes for gate frequencies and displacements.
+                    positive = torch.isfinite(pre_freq) & (pre_freq > 0)
+                    pre_freq, pre_modes = pre_freq[positive], pre_modes[positive]
                 Hij = nbo_calibrator.calibrate_hij(
                     Hij, nbo, edge_index, num_nodes, pos=pos_dev,
                     enk_ood_score=_gsc_enk_ood_score,
@@ -1945,7 +1951,7 @@ def generate_spectrum(
     freq, modes = hessfreq(
         Hi=Hi, Hij=Hij, masses=masses,
         edge_index=edge_index, normal=False,
-        linear=linear, scale=scale,
+        linear=linear, scale=scale, pos=pos_dev,
     )
     if freq_scale_factor != 1.0:
         freq = freq * freq_scale_factor
@@ -1957,11 +1963,14 @@ def generate_spectrum(
     sigma_ir = sigma if sigma_ir is None else sigma_ir
     sigma_raman = sigma if sigma_raman is None else sigma_raman
     x_axis = torch.linspace(freq_range[0], freq_range[1], freq_points, device=device)
-    yir = Lorenz_broadening(freq, ir_int, c=x_axis, sigma=sigma_ir)
-    yram = Lorenz_broadening(freq, raman_act, c=x_axis, sigma=sigma_raman)
+    # Retain imaginary modes in the output, but broaden only real vibrations.
+    real_mask = torch.isfinite(freq) & (freq > 0)
+    yir = Lorenz_broadening(freq[real_mask], ir_int[real_mask], c=x_axis, sigma=sigma_ir)
+    yram = Lorenz_broadening(freq[real_mask], raman_act[real_mask], c=x_axis, sigma=sigma_raman)
 
     out = {
         "freq": freq.detach().cpu(),
+        "imaginary_freq": freq[torch.isfinite(freq) & (freq < 0)].detach().cpu(),
         "ir_int": ir_int.detach().cpu(),
         "raman_act": raman_act.detach().cpu(),
         "x_axis": x_axis.detach().cpu(),
@@ -1971,6 +1980,7 @@ def generate_spectrum(
     if return_internal:
         out.update({
             "modes": modes.detach().cpu(),
+            "masses": masses.detach().cpu(),
             "edge_index": edge_index.detach().cpu(),
             "Hi": Hi.detach().cpu(),
             "Hij": Hij.detach().cpu(),
@@ -2523,10 +2533,10 @@ def generate_detanet_spectrum(
     """Full IR + Raman pipeline with the four DetaNet models (for comparison against V2 results)."""
     pos_dev = pos.to(device)
     z_dev = z.to(device)
-    edge_index = radius_graph(x=pos_dev, r=5.0, batch=None, max_num_neighbors=1000)
+    edge_index = radius_graph(x=pos_dev, r=5.0, batch=None, max_num_neighbors=64)
 
     # DetaNet forward: no batch argument
-    pos_g = pos_dev.requires_grad_(True)
+    pos_g = pos_dev.detach().requires_grad_(True)
     with torch.enable_grad():
         Hi  = model_Hi( pos=pos_g, z=z_dev, batch=None).detach()
         Hij = model_Hij(pos=pos_g, z=z_dev, edge_index=edge_index, batch=None).detach()
@@ -2535,7 +2545,8 @@ def generate_detanet_spectrum(
 
     masses = atom_masses[z_dev.cpu()].to(device)
     freq, modes = hessfreq(Hi=Hi, Hij=Hij, masses=masses, edge_index=edge_index,
-                           normal=False, linear=linear, scale=scale)
+                           normal=False, linear=linear, scale=scale, pos=pos_dev.detach())
+    imaginary = freq[torch.isfinite(freq) & (freq < 0)] * freq_scale_factor
     real_mask = torch.isfinite(freq) & (freq > 0)
     freq  = freq[real_mask]
     modes = modes[real_mask]
@@ -2553,6 +2564,7 @@ def generate_detanet_spectrum(
 
     return {
         "freq":      freq.detach().cpu(),
+        "imaginary_freq": imaginary.detach().cpu(),
         "ir_int":    ir_int.detach().cpu(),
         "raman_act": raman_act.detach().cpu(),
         "x_axis":    x_axis.detach().cpu(),
@@ -2700,7 +2712,7 @@ def _run_batch_full(args, device: torch.device) -> None:
             hij_xh_freq_min=float(getattr(args, "nbo_gsc_hij_xh_freq_min", 2200.0)),
             hij_xh_freq_max=float(getattr(args, "nbo_gsc_hij_xh_freq_max", 4200.0)),
             hij_mode_participation_threshold=float(getattr(args, "nbo_gsc_hij_mode_participation", 0.015)),
-            hij_hii_comp_strength=float(getattr(args, "nbo_gsc_hij_hii_comp", 1.0)),
+            hij_hii_comp_strength=float(getattr(args, "nbo_gsc_hij_hii_comp", 0.1)),
             hij_gate_mode=str(getattr(args, "nbo_gsc_hij_gate_mode", "adaptive")),
             hij_train_elements=getattr(args, "nbo_gsc_hij_train_elements", "1,6,7,8,9"),
             hij_train_bond_classes=getattr(args, "nbo_gsc_hij_train_bond_classes", ""),
@@ -2786,7 +2798,7 @@ def _run_batch_full(args, device: torch.device) -> None:
             hij_xh_freq_min=float(getattr(args, "nbo_gsc_hij_xh_freq_min", 2200.0)),
             hij_xh_freq_max=float(getattr(args, "nbo_gsc_hij_xh_freq_max", 4200.0)),
             hij_mode_participation_threshold=float(getattr(args, "nbo_gsc_hij_mode_participation", 0.015)),
-            hij_hii_comp_strength=float(getattr(args, "nbo_gsc_hij_hii_comp", 1.0)),
+            hij_hii_comp_strength=float(getattr(args, "nbo_gsc_hij_hii_comp", 0.1)),
             hij_gate_mode=str(getattr(args, "nbo_gsc_hij_gate_mode", "adaptive")),
             hij_train_elements=getattr(args, "nbo_gsc_hij_train_elements", "1,6,7,8,9"),
             hij_train_bond_classes=getattr(args, "nbo_gsc_hij_train_bond_classes", ""),
@@ -2878,6 +2890,8 @@ def _run_batch_full(args, device: torch.device) -> None:
                 skeleton_radius=args.skeleton_radius,
                 nbo_calibrator=nbo_calibrator,
                 gsc_branches=_gsc_branches,
+                max_neighbors=args.v2_max_neighbors, return_internal=args.save_internal,
+                gsc_mode_scale=args.gsc_mode_scale, fixed_ep_gate=args.fixed_ep_gate,
             )
 
             results_off = generate_spectrum(
@@ -2894,6 +2908,8 @@ def _run_batch_full(args, device: torch.device) -> None:
                 skeleton_radius=args.skeleton_radius,
                 nbo_calibrator=nbo_calibrator,
                 gsc_branches=_gsc_branches,
+                max_neighbors=args.v2_max_neighbors, return_internal=args.save_internal,
+                gsc_mode_scale=args.gsc_mode_scale, fixed_ep_gate=args.fixed_ep_gate,
             )
 
             results_ep = None
@@ -2917,6 +2933,8 @@ def _run_batch_full(args, device: torch.device) -> None:
                     skeleton_radius=args.skeleton_radius,
                     nbo_calibrator=nbo_calibrator_ep_batch,
                     gsc_branches=_gsc_branches,
+                    max_neighbors=args.v2_max_neighbors, return_internal=args.save_internal,
+                    gsc_mode_scale=args.gsc_mode_scale, fixed_ep_gate=args.fixed_ep_gate,
                 )
 
             # Optional DetaNet comparison
@@ -2936,14 +2954,8 @@ def _run_batch_full(args, device: torch.device) -> None:
 
             # Save npz
             npz_path = out_dir / f"{fname_base}.npz"
-            save_d = {k: v.numpy() for k, v in results.items()}
+            save_d = _spectrum_arrays(results, results_off, results_ep, det_results, args)
             save_d["smiles"] = np.array([smi])
-            if results_ep is not None:
-                for k, v in results_ep.items():
-                    save_d[f"ep_{k}"] = v.numpy()
-            if det_results is not None:
-                for k, v in det_results.items():
-                    save_d[f"det_{k}"] = v.numpy()
             np.savez(str(npz_path), **save_d)
             print(f"  data: {npz_path.name}")
 
@@ -3043,6 +3055,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="How to read Gaussian .txt reference spectra. auto prefers Peak information over the already-broadened Spectra curve.")
 
     # Device
+    p.add_argument("--gsc_profile", choices=tuple(GSC_PROFILES), default=None,
+                   help="Branch settings for --ep. Explicit options take precedence.")
+    p.add_argument("--gsc_mode_scale", type=float, default=None,
+                   help="Absolute scale for the mode gate only. By default use the output scale.")
+    p.add_argument("--fixed_ep_gate", action="store_true",
+                   help="Keep EP injector gates at checkpoint values before GSC.")
+    p.add_argument("--save_internal", action="store_true",
+                   help="Include SENK response tensors, masses and aligned modes in NPZ output.")
     p.add_argument("--ep", action="store_true",
                    help="Use the canonical SENK-EP defaults and auto-fill the EP checkpoints.")
     p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
@@ -3145,10 +3165,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "For example, --nbo_ep_branches dp means only depolar uses EP. "
                         "Empty = all branches inherit the --electron_prior_ckpt behavior (backward compatibility)")
     p.add_argument("--nbo_gsc_branches", type=str, default="hij,dd",
-                   help="Comma-separated GSC-calibrated branches: hii/hij/dd/dp. "
+                   help="Comma-separated GSC-calibrated branches: hij/dd/dp. "
                         "For example, --nbo_gsc_branches hij,dd calibrates hij and dedipole. "
                         "Requires at least one EP-activated branch to supply NBO features. "
-                        "Empty = calibrate all branches when EP is available")
+                        "Use --nbo_gsc_enabled false for EP-CR alone.")
     p.add_argument("--nbo_train_stats", type=str, default="",
                    help="Training-set norm_stats.pt for GSC z-score normalization (optional)")
     p.add_argument("--nbo_gsc_enabled", type=_str_to_bool, default=False, choices=[True, False],
@@ -3322,15 +3342,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Additional frequency scale factor for fine-tuning predicted frequencies to align with the reference spectrum (default 1.0; "
                         "affects predictions only, not the reference spectrum)")
     p.add_argument("--sigma", type=float, default=12.0,
-                   help="Lorenz broadening half-width (cm^-1)")
+                   help="Lorentzian broadening FWHM (cm^-1)")
     p.add_argument("--sigma_ir", type=float, default=None,
-                   help="IR-specific broadening half-width (cm^-1). When unspecified, --sigma is used. DetaNet examples typically use 15.")
+                   help="IR-specific broadening FWHM (cm^-1). When unspecified, --sigma is used. DetaNet examples typically use 15.")
     p.add_argument("--sigma_raman", type=float, default=None,
-                   help="Raman-specific broadening half-width (cm^-1). When unspecified, --sigma is used. DetaNet examples typically use 12.")
+                   help="Raman-specific broadening FWHM (cm^-1). When unspecified, --sigma is used. DetaNet examples typically use 12.")
     p.add_argument("--sigma_scale_factor", type=float, default=1.0,
                    help="Additional broadening scale multiplier applied to the effective sigma of both IR and Raman.")
     p.add_argument("--linear", action="store_true",
-                   help="Linear molecule (remove 5 translational/rotational modes instead of 6)")
+                   help="Compatibility option. Rigid rank is inferred from coordinates.")
     p.add_argument("--freq_min", type=float, default=500.0)
     p.add_argument("--freq_max", type=float, default=4000.0)
     p.add_argument("--freq_points", type=int, default=3501)
@@ -3338,25 +3358,52 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def parse_inference_args(argv=None):
+    """Resolve defaults, then profiles, then explicit switches."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.gsc_profile and not args.ep:
+        parser.error("--gsc_profile requires --ep")
+    if args.ep or args.hij_ep_ckpt or args.dd_ep_ckpt or args.dp_ep_ckpt:
+        apply_canonical_ep_defaults(args, fill_ep_checkpoints=args.ep)
+        if args.gsc_profile:
+            apply_gsc_profile(args, args.gsc_profile)
+        # Reapply only the options actually supplied by the caller.
+        args = parser.parse_args(argv, namespace=args)
+        branches = [b.strip() for b in args.nbo_gsc_branches.split(",") if b.strip()]
+        if args.nbo_gsc_enabled and (not branches or set(branches) - {"hij", "dd", "dp"}):
+            parser.error("Select hij, dd and/or dp, or disable GSC with --nbo_gsc_enabled false")
+        if not args.nbo_gsc_enabled:
+            args.nbo_gsc_branches = ""
+        print(f"[EP] GSC={args.nbo_gsc_branches or 'off'} "
+              f"mode_gate={args.nbo_gsc_hij_mode_aware} alpha_dp={args.nbo_gsc_alpha_dp} "
+              f"radius={args.radius} neighbors={args.v2_max_neighbors}")
+    for scale in (args.scale, args.freq_scale_factor, args.gsc_mode_scale):
+        if scale is not None and (not math.isfinite(scale) or scale <= 0):
+            parser.error("Frequency scales must be positive and finite")
+    return args
+
+
+def _spectrum_arrays(results, results_off, results_ep, det_results, args):
+    arrays = {}
+    for prefix, result in (("", results), ("off_", results_off), ("ep_", results_ep), ("det_", det_results)):
+        for key, value in (result or {}).items():
+            if isinstance(value, torch.Tensor):
+                arrays[prefix + key] = value.detach().cpu().numpy()
+    arrays["frequency_scale"] = np.asarray(args.scale * args.freq_scale_factor)
+    arrays["gsc_branches"] = np.asarray(args.nbo_gsc_branches if args.nbo_gsc_enabled else "")
+    arrays["gsc_mode_scale"] = np.asarray(args.gsc_mode_scale or args.scale * args.freq_scale_factor)
+    arrays["hij_mode_aware"] = np.asarray(args.nbo_gsc_hij_mode_aware)
+    arrays["alpha_dp"] = np.asarray(args.nbo_gsc_alpha_dp)
+    arrays["fixed_ep_gate"] = np.asarray(args.fixed_ep_gate)
+    arrays["radius"] = np.asarray(args.radius)
+    arrays["max_neighbors"] = np.asarray(args.v2_max_neighbors)
+    return arrays
+
+
 def main():
     global DETANET_OOD_EMBEDDING_MODE
-    args = build_parser().parse_args()
-    _ep_requested = bool(
-        getattr(args, "ep", False)
-        or getattr(args, "hij_ep_ckpt", "")
-        or getattr(args, "dd_ep_ckpt", "")
-        or getattr(args, "dp_ep_ckpt", "")
-    )
-    if _ep_requested:
-        _ep_auto_filled = apply_canonical_ep_defaults(
-            args,
-            fill_ep_checkpoints=bool(getattr(args, "ep", False)),
-        )
-        if _ep_auto_filled:
-            print(
-                "[INFO] canonical SENK-EP defaults -> "
-                + ", ".join(_ep_auto_filled)
-            )
+    args = parse_inference_args()
     DETANET_OOD_EMBEDDING_MODE = str(getattr(args, "detanet_ood_embedding", "mean_periodic"))
     sigma_ir = (args.sigma_ir if args.sigma_ir is not None else args.sigma) * args.sigma_scale_factor
     sigma_raman = (args.sigma_raman if args.sigma_raman is not None else args.sigma) * args.sigma_scale_factor
@@ -3542,7 +3589,7 @@ def main():
             hij_xh_freq_min=float(getattr(args, "nbo_gsc_hij_xh_freq_min", 2200.0)),
             hij_xh_freq_max=float(getattr(args, "nbo_gsc_hij_xh_freq_max", 4200.0)),
             hij_mode_participation_threshold=float(getattr(args, "nbo_gsc_hij_mode_participation", 0.015)),
-            hij_hii_comp_strength=float(getattr(args, "nbo_gsc_hij_hii_comp", 1.0)),
+            hij_hii_comp_strength=float(getattr(args, "nbo_gsc_hij_hii_comp", 0.1)),
             hij_gate_mode=str(getattr(args, "nbo_gsc_hij_gate_mode", "adaptive")),
             hij_train_elements=getattr(args, "nbo_gsc_hij_train_elements", "1,6,7,8,9"),
             hij_train_bond_classes=getattr(args, "nbo_gsc_hij_train_bond_classes", ""),
@@ -3630,7 +3677,7 @@ def main():
             hij_xh_freq_min=float(getattr(args, "nbo_gsc_hij_xh_freq_min", 2200.0)),
             hij_xh_freq_max=float(getattr(args, "nbo_gsc_hij_xh_freq_max", 4200.0)),
             hij_mode_participation_threshold=float(getattr(args, "nbo_gsc_hij_mode_participation", 0.015)),
-            hij_hii_comp_strength=float(getattr(args, "nbo_gsc_hij_hii_comp", 1.0)),
+            hij_hii_comp_strength=float(getattr(args, "nbo_gsc_hij_hii_comp", 0.1)),
             hij_gate_mode=str(getattr(args, "nbo_gsc_hij_gate_mode", "adaptive")),
             hij_train_elements=getattr(args, "nbo_gsc_hij_train_elements", "1,6,7,8,9"),
             hij_train_bond_classes=getattr(args, "nbo_gsc_hij_train_bond_classes", ""),
@@ -3707,6 +3754,8 @@ def main():
         skeleton_radius=args.skeleton_radius,
         nbo_calibrator=nbo_calibrator,
         gsc_branches=_gsc_branches_interactive,
+        max_neighbors=args.v2_max_neighbors, return_internal=args.save_internal,
+        gsc_mode_scale=args.gsc_mode_scale, fixed_ep_gate=args.fixed_ep_gate,
     )
 
     print("\nStarting ENK-off spectrum computation ...")
@@ -3728,6 +3777,8 @@ def main():
         skeleton_radius=args.skeleton_radius,
         nbo_calibrator=nbo_calibrator,
         gsc_branches=_gsc_branches_interactive,
+        max_neighbors=args.v2_max_neighbors, return_internal=args.save_internal,
+        gsc_mode_scale=args.gsc_mode_scale, fixed_ep_gate=args.fixed_ep_gate,
     )
 
 # --- SENK-EP spectrum ---
@@ -3757,6 +3808,8 @@ def main():
             skeleton_radius=args.skeleton_radius,
             nbo_calibrator=nbo_calibrator_ep,
             gsc_branches=_gsc_branches_interactive,
+            max_neighbors=args.v2_max_neighbors, return_internal=args.save_internal,
+            gsc_mode_scale=args.gsc_mode_scale, fixed_ep_gate=args.fixed_ep_gate,
         )
 
 # --- Mode summary ---
@@ -3816,13 +3869,7 @@ def main():
 
 # --- Save npz ---
     if args.out:
-        save_dict = {k: v.numpy() for k, v in results.items()}
-        if results_ep is not None:
-            for k, v in results_ep.items():
-                save_dict[f"ep_{k}"] = v.numpy()
-        if det_results is not None:
-            for k, v in det_results.items():
-                save_dict[f"det_{k}"] = v.numpy()
+        save_dict = _spectrum_arrays(results, results_off, results_ep, det_results, args)
         np.savez(args.out, **save_dict)
         print(f"\nSpectrum data saved: {args.out}")
 

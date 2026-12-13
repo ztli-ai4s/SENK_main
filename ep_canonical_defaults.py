@@ -89,3 +89,32 @@ def apply_canonical_ep_defaults(args: Any, *, fill_ep_checkpoints: bool = False)
     _set_if_outdated(args, "nbo_gsc_hij_interaction_soften_scale", (1.3,), 1.0, changes)
     _set_if_outdated(args, "nbo_gsc_hij_interaction_alpha_scale", (3.0,), 1.0, changes)
     return changes
+
+
+# Branch settings are independent of graph construction and frequency scaling.
+GSC_PROFILES = {
+    "epcr": "",
+    "hessian": "hij",
+    "dipole": "dd",
+    "spectral": "hij,dd",
+    "tensor": "hij,dd,dp",
+}
+
+
+def apply_gsc_profile(args: Any, profile: str) -> None:
+    '''Set the inference branches before applying explicit CLI overrides.'''
+    args.nbo_gsc_branches = GSC_PROFILES[profile]
+    args.nbo_gsc_enabled = bool(args.nbo_gsc_branches)
+    args.nbo_gsc_hij_mode_aware = profile != "tensor"
+    args.nbo_gsc_dd_interaction_gate_scale = 0.0
+    args.nbo_gsc_dp_gate_mode = "direct"
+    args.nbo_gsc_dp_interaction_gate_scale = 0.0
+    args.nbo_gsc_dp_interaction_boost = 0.0
+    args.nbo_gsc_alpha_dp = 0.10 if profile == "tensor" else 0.0
+    if profile == "tensor":
+        args.nbo_gsc_alpha_dd = 0.0
+        args.nbo_gsc_dd_trace_mode = "off"
+        args.nbo_gsc_dd_bond_gate_mode = "direct"
+        args.nbo_gsc_dd_sum_rule = 0.0
+        args.nbo_gsc_bond_dipole_factor = 0.20
+        args.nbo_gsc_alpha_bond = 0.12

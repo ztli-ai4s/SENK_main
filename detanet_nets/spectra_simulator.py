@@ -9,8 +9,55 @@ from .model_loader import *
 from torch_scatter import scatter
 from torch_geometric.nn import radius_graph
 
-def hessfreq(Hi,Hij,edge_index,masses,normal=False,linear=False,scale=0.965):
-    '''Combine the Hessian matrices of the Hi and Hij parts and calculate the frequencies and normal coordinates'''
+def _projected_hessfreq(Hi, Hij, edge_index, masses, pos, normal, scale):
+    """Return signed internal frequencies after rigid-body projection."""
+    device, dtype = Hi.device, Hi.dtype
+    n = Hi.shape[0]
+    pos = torch.as_tensor(pos, dtype=torch.float64, device=device)
+    masses = torch.as_tensor(masses, dtype=torch.float64, device=device)
+    if n == 0 or pos.shape != (n, 3) or masses.shape != (n,):
+        raise ValueError('Expected positions [N, 3] and masses [N] for a nonempty molecule')
+    if not (torch.isfinite(pos).all() and torch.isfinite(masses).all() and (masses > 0).all()):
+        raise ValueError('Positions and positive masses must be finite')
+    if n > 1 and (pos == pos[0]).all():
+        raise ValueError('All atomic positions coincide')
+    # Project mass-weighted translations and rotations before diagonalization.
+    root = masses.sqrt()
+    axes = torch.eye(3, dtype=pos.dtype, device=device)
+    centered = pos - (masses[:, None] * pos).sum(dim=0) / masses.sum()
+    translations = (root[:, None, None] * axes).reshape(-1, 3) / root.norm()
+    rotations = torch.linalg.cross(axes[None, :, :].expand(n, -1, -1), centered[:, None, :].expand(-1, 3, -1))
+    rotations = (root[:, None, None] * rotations).transpose(1, 2).reshape(-1, 3)
+    rot_basis, singular, _ = torch.linalg.svd(rotations, full_matrices=False)
+    rank = int((singular > singular[0] * 1e-8).sum().item())
+    basis, _ = torch.linalg.qr(torch.cat((translations, rot_basis[:, :rank]), dim=1), mode='complete')
+    internal = basis[:, 3 + rank:]
+    hessian = torch.zeros((n, 3, n, 3), dtype=pos.dtype, device=device)
+    i, j = edge_index.to(device)
+    diag = torch.arange(n, device=device)
+    hessian[j, :, i, :] = Hij.to(device=device, dtype=pos.dtype)
+    hessian[diag, :, diag, :] = Hi.to(dtype=pos.dtype)
+    hessian = hessian.reshape(3*n, 3*n)
+    if not torch.isfinite(hessian).all():
+        raise ValueError("Non-finite Hessian blocks")
+    inv_root = masses.rsqrt().repeat_interleave(3)
+    weighted = hessian * inv_root[:, None] * inv_root[None, :]
+    weighted = 0.5 * (weighted + weighted.T)
+    reduced = internal.T @ weighted @ internal
+    eva, evec = torch.linalg.eigh(0.5 * (reduced + reduced.T))
+    freq = torch.sign(eva) * torch.sqrt(torch.abs(eva) * hess_t) / (2 * torch.pi * cm_hz)
+    modes = -(internal @ evec).T * inv_root
+    if normal:
+        modes = modes / modes.norm(dim=1, keepdim=True).clamp_min(torch.finfo(modes.dtype).tiny)
+    if scale is not None:
+        freq = freq * scale
+    return freq.to(dtype=dtype), modes.reshape(eva.numel(), n, 3).to(dtype=dtype)
+
+
+def hessfreq(Hi,Hij,edge_index,masses,normal=False,linear=False,scale=0.965,pos=None):
+    '''Calculate internal modes; without positions, use legacy mode selection.'''
+    if pos is not None:
+        return _projected_hessfreq(Hi, Hij, edge_index, masses, pos, normal, scale)
     wmasses=torch.pow(masses.to(Hi.device),-0.5).repeat_interleave(3, dim=0)
     wmat=wmasses[:,None]*wmasses[None,:]
 
@@ -65,16 +112,50 @@ def hessfreq(Hi,Hij,edge_index,masses,normal=False,linear=False,scale=0.965):
 
 def chain_rule_ir(dd,modes):
     '''Calculation of infrared intensity by the chain rule'''
-    irs=(modes[...,None]*dd[None,:,:,:]).reshape(modes.shape[0],-1,3)
+    if modes.shape[0] == 0:
+        return dd.new_zeros((0,))
+    irs=(modes[...,None]*dd.to(modes.device)[None,:,:,:]).reshape(modes.shape[0],-1,3)
     irxyz=torch.sum(irs,dim=1)
     ir=irxyz.norm(dim=-1)**2
     return ir*ir_coff
 
 def chain_rule_raman(dp,modes):
     '''Calculation of raman tensor by the chain rule'''
-    ramans=(modes[...,None]*dp[None,:,:,:]).reshape(modes.shape[0],-1,6)
+    if modes.shape[0] == 0:
+        return dp.new_zeros((0, 6))
+    ramans=(modes[...,None]*dp.to(modes.device)[None,:,:,:]).reshape(modes.shape[0],-1,6)
     raman_tensor=torch.sum(ramans,dim=1)
     return raman_tensor
+
+
+
+def spectral_sensitivity(freq, ir_intensity, frequency_scale=1.0, floor_cm1=0.0):
+    '''Calculate sensitivity; frequency_scale is the applied frequency multiplier.'''
+    if freq.ndim != 1 or freq.shape != ir_intensity.shape:
+        raise ValueError('Frequency and IR intensity must match mode by mode')
+    if not (0 < frequency_scale < float('inf')) or not (0 <= floor_cm1 < float('inf')):
+        raise ValueError('frequency_scale must be positive and floor_cm1 nonnegative')
+    valid = torch.isfinite(freq) & (freq > 0)
+    if not valid.any():
+        return None
+    values = freq[valid].to(torch.float64) / frequency_scale
+    intensity = ir_intensity.to(freq.device)[valid].to(torch.float64)
+    if not torch.isfinite(intensity).all() or (intensity < 0).any():
+        raise ValueError('IR intensities must be finite and nonnegative')
+    factor = (hess_t ** 0.5) / (2 * torch.pi * cm_hz)
+    curvature = (values / factor).square()
+    if floor_cm1 > 0:
+        curvature = curvature.clamp_min((floor_cm1 / factor) ** 2)
+    weights = curvature.reciprocal()
+    ir_normalized = intensity / intensity.max().clamp_min(torch.finfo(intensity.dtype).tiny)
+    response = (weights * ir_normalized).sum() / weights.sum()
+    softness = weights.max()
+    return {
+        'softness': float(softness),
+        'ir_response': float(response),
+        'sensitivity': float(torch.log1p(softness) * torch.log1p(response)),
+    }
+
 
 def get_raman_act(raman_tensor):
     '''Calculation of Raman activity from the Raman tensor'''
@@ -123,23 +204,24 @@ class nn_vib_analysis(torch.nn.Module):
         dd= self.model_dd(pos=pos,z=z,batch=batch)
         dp= self.model_dp(pos=pos,z=z,batch=batch)
         if batch is None:
-            freq,modes=hessfreq(Hi=Hi,Hij=Hij,masses=atom_masses[z], edge_index=edge_index, normal=False
-                            , linear=self.linear,scale=self.scale)
+            freq,modes=hessfreq(Hi=Hi,Hij=Hij,masses=atom_masses[z.cpu()].to(pos.device), edge_index=edge_index, normal=False
+                            , linear=self.linear,scale=self.scale,pos=pos)
             ir_int=chain_rule_ir(dd=dd,modes=modes)
             raman_act=get_raman_act(chain_rule_raman(dp=dp,modes=modes))
             return freq,ir_int,raman_act
         else:
             vib_list = []
             atom_num=0
-            for n in range(0,batch.max()):
+            for n in range(int(batch.max().item()) + 1):
+                atom_start = atom_num
                 bat_edge_index_mid = edge_index[:,edge_index[1]>=atom_num]
                 Hij_m=Hij[edge_index[1]>=atom_num]
                 atom_num=atom_num+len(batch[batch==n])
                 bat_edge_index = bat_edge_index_mid[:,bat_edge_index_mid[1] < atom_num]
                 Hij_o = Hij_m[bat_edge_index_mid[1] < atom_num]
                 freq, modes = hessfreq(Hi=Hi[batch==n], Hij=Hij_o,
-                                       masses=atom_masses[z[batch==n]], edge_index=bat_edge_index-bat_edge_index.min()
-                                       , normal=False, linear=self.linear, scale=self.scale)
+                                       masses=atom_masses[z[batch==n].cpu()].to(pos.device), edge_index=bat_edge_index-atom_start
+                                       , normal=False, linear=self.linear, scale=self.scale, pos=pos[batch==n])
                 ir_int = chain_rule_ir(dd=dd[batch==n], modes=modes)
                 raman_act = get_raman_act(chain_rule_raman(dp=dp[batch==n], modes=modes))
                 vib_list.append([freq,ir_int, raman_act])

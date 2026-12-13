@@ -2,47 +2,10 @@
 NBO Consistency Regularization (NBO-CR) Loss
 =============================================
 
-Forces the spectral prediction model to maintain physical consistency with
-NBO (Natural Bond Orbital) predictions from the electron prior predictor.
-
-Physical relationships enforced (TRAINING-TIME only):
-  1. |Hij_along| ∝ k * occ^α  (Badger rule, NBO-consensus-weighted)
-  2. Σ Z*_i = Q_total × I      (acoustic sum rule — EXACT physical law)
-  3. |∂α/∂R| ∝ delocal         (polarizability derivative ↔ electron delocalization)
-
-Born charge magnitude relationships (||Z*||_F ∝ |q|^b_q * delocal^b_d) and
-directional corrections (Z*_a^∥ ≈ q_a + η·Δq·BO) are handled at INFERENCE
-time by NBOGuidedCalibrator (GSC), NOT here in CR.  These are statistical
-trends, not physical laws — enforcing them during training destroys DFT
-accuracy because the same NPA charge can correspond to Born charges differing
-by 10× depending on element, hybridization, and coordination.
-
-These relationships are **universal** — they hold for any molecule, not just
-training-set molecules.  By enforcing them during EP training, the model
-learns to respect NBO-implied physics, which naturally transfers to unseen
-molecules where geometric features alone are insufficient.
-
-Why NOT Hii?
-------------
-Hii (diagonal Hessian) is NOT separately regularized because:
-  - Hii is the row-sum of the full Hessian: Hii_αα ≈ -Σ_j Hij_αβ
-  - When Hij is physically consistent with NBO, Hii is implicitly consistent
-  - Hii is dominated by local bond-stretching force constants that are
-    well-captured by distance-based features; NBO adds little new information
-  - A direct NBO→Hii proxy is physically weaker than NBO→Hij because Hii
-    sums contributions from ALL neighbors, diluting any single NBO signal
-
-Usage in training:
-    nbo_cr = NBOConsistencyLoss(alpha_init=0.6, ...)
-    # After forward pass, before optimizer step:
-    cr_loss = nbo_cr(model, data, pred, branch)
-    total_loss = spectral_loss + nbo_cr_weight * cr_loss
-
-CR loss gradient direction:
-    NBO features are detached so the electron-prior predictor is not trained
-    by this loss. The spectral prediction and the small CR calibration
-    parameters both receive gradients, so the proxy must stay low-dimensional
-    and physically interpretable.
+Empirical regularizers for the three response branches.
+The bond feature f0 is the first stored endpoint contribution.
+The dipole penalty uses the numerical NPA sum as a target.
+The polarizability penalty uses a packed row norm that depends on orientation.
 """
 
 from __future__ import annotations
@@ -54,7 +17,6 @@ from typing import Optional, Dict, Any
 
 from nbo_spectral_calibration import _bond_occupancy_col
 
-
 def _extract_nbo_from_model(model: torch.nn.Module) -> Optional[Dict[str, torch.Tensor]]:
     prior = getattr(model, "electron_prior", None)
     if prior is None:
@@ -63,7 +25,6 @@ def _extract_nbo_from_model(model: torch.nn.Module) -> Optional[Dict[str, torch.
     if not isinstance(nbo, dict) or not nbo:
         return None
     return nbo
-
 
 def _match_undirected_edges_simple(
     edge_index: torch.Tensor,
@@ -91,23 +52,8 @@ def _match_undirected_edges_simple(
         bond_ids = match_any.float().argmax(dim=1)
     return bond_ids, bond_mask
 
-
 class NBOConsistencyLoss(torch.nn.Module):
-    """NBO consistency regularization for spectral prediction models.
-
-    Learnable parameters:
-      - log_k_hij, alpha: Badger rule |Hij_along| ∝ k * occ^alpha,
-        per-bond weighted by NBO consensus across independent bond-order
-        indicators (occupancy, DI, LBO, Mayer).  When indicators agree
-        the CR signal is strong; when they disagree (OOD bonds) it mutes.
-      - log_c_dp, log_d_dp: |∂α/∂R| ∝ c * delocal^d (power law)
-
-    Dedipole (Born charge) only enforces the acoustic sum rule
-    Σ Z*_i = Q_total × I — an EXACT physical law that never conflicts
-    with DFT accuracy.  Magnitude and directional constraints are
-    handled by NBOGuidedCalibrator (GSC) at inference time.
-    """
-
+    """NBO-guided empirical losses for the response branches."""
     def __init__(
         self,
         alpha_init: float = 0.6,
@@ -132,7 +78,6 @@ class NBOConsistencyLoss(torch.nn.Module):
         self.log_eta = torch.nn.Parameter(torch.tensor(math.log(max(eta_init, 0.01))))
         self.dd_sum_rule_weight = dd_sum_rule_weight
         self.eps = eps
-
     @property
     def alpha(self):
         return self.log_alpha.exp()
@@ -152,7 +97,6 @@ class NBOConsistencyLoss(torch.nn.Module):
     @property
     def eta(self):
         return self.log_eta.exp()
-
     def forward(
         self,
         model: torch.nn.Module,
@@ -161,14 +105,12 @@ class NBOConsistencyLoss(torch.nn.Module):
         branch: str,
     ) -> torch.Tensor:
         """Compute NBO consistency loss for the given branch.
-
         Parameters
         ----------
         model : the spectral prediction model (must have electron_prior)
         data : the batch data (must have edge_index, pos, z, batch)
         pred : the model's spectral prediction tensor
         branch : one of 'hij', 'dedipole', 'depolar', 'hii', etc.
-
         Returns
         -------
         Scalar loss tensor (0 if NBO unavailable or branch not applicable)
@@ -176,7 +118,6 @@ class NBOConsistencyLoss(torch.nn.Module):
         nbo = _extract_nbo_from_model(model)
         if nbo is None:
             return torch.tensor(0.0, device=pred.device)
-
         if branch == "hij":
             return self._hij_consistency(pred, nbo, data)
         elif branch in ("dedipole", "sobolev_dipole"):
@@ -185,36 +126,15 @@ class NBOConsistencyLoss(torch.nn.Module):
             return self._depolar_consistency(pred, nbo, data)
         else:
             return torch.tensor(0.0, device=pred.device)
-
     def _hij_consistency(
         self,
         hij_pred: torch.Tensor,
         nbo: Dict[str, torch.Tensor],
         data: Any,
     ) -> torch.Tensor:
-        """Consensus-weighted Badger rule for off-diagonal Hessian.
-
-        Uses NBO bond occupancy to predict |Hij_along| via Badger's rule:
-          |Hij_along| ∝ k * occ^alpha
-
-        The key innovation is NBO CONSENSUS WEIGHTING: the qcmol bond_pred
-        (18-dim) contains multiple independent bond-order indicators —
-        NBO occupancy, Wiberg index, Mayer bond order, DI, LBO — from
-        different quantum-chemistry methodologies.  When these indicators
-        AGREE, NBO is confident about the bond type and the Badger signal
-        is at full strength.  When they DISAGREE, the bond is unfamiliar
-        (OOD relative to NBO's training data) and the CR signal is
-        automatically muted.
-
-        This lets the model learn from NBO's broad chemical knowledge
-        (PubChem + PDBbind) where NBO is confident, without being forced
-        toward a crude formula for exotic bonds where NBO itself is
-        uncertain.  The consensus weight is fully detached — it only
-        scales the per-bond loss, no gradient flows to NBO features.
-        """
+        """Empirical longitudinal-Hessian penalty using the legacy f0 feature."""
         bond_pred = nbo.get("bond_pred")
         atom_bond_local = nbo.get("atom_bond_local")
-
         if bond_pred is None or atom_bond_local is None:
             return torch.tensor(0.0, device=hij_pred.device)
         if bond_pred.numel() == 0 or atom_bond_local.numel() == 0:
@@ -223,7 +143,6 @@ class NBOConsistencyLoss(torch.nn.Module):
         device = hij_pred.device
         bond_pred = bond_pred.to(device)
         atom_bond_local = atom_bond_local.to(device)
-
         edge_index = getattr(data, "edge_index", None)
         if edge_index is None:
             return torch.tensor(0.0, device=device)
@@ -235,7 +154,6 @@ class NBOConsistencyLoss(torch.nn.Module):
         )
         if not bond_mask.any():
             return torch.tensor(0.0, device=device)
-
         hij_mat = hij_pred.view(-1, 3, 3)
         pos = getattr(data, "pos", None)
         if pos is not None:
@@ -250,10 +168,8 @@ class NBOConsistencyLoss(torch.nn.Module):
         else:
             hij_norm = hij_mat.norm(dim=(-2, -1))
             hij_bond = hij_norm[bond_mask].clamp(min=self.eps)
-
         log_hij = torch.log(hij_bond)
-
-        # Badger rule: NBO occupancy → predicted log|Hij_along|
+        # The legacy bond feature is the first stored bond column.
         occ_col = _bond_occupancy_col(int(bond_pred.size(1)))
         if occ_col is None:
             return torch.tensor(0.0, device=device)
@@ -262,17 +178,15 @@ class NBOConsistencyLoss(torch.nn.Module):
         log_occ = torch.log(matched_occ)
         nbo_implied = self.log_k_hij + self.alpha * log_occ
         per_bond_se = (log_hij - nbo_implied).pow(2)
-
-        # NBO consensus: cross-check independent bond-order indicators
+        # Compare f0 with auxiliary bond descriptors.
         matched_bp = bond_pred[bond_ids[bond_mask]].detach()
         n_cols = int(matched_bp.size(1))
 
         # Collect independent bond-strength indicators.
-        # Column 0 = NBO occupancy (always present).
+        # Column 0 is the legacy f0 feature.
         ind_0 = matched_bp[:, 0:1].clamp(min=0.0)
         col_max_0 = ind_0.max().clamp(min=self.eps)
         indicators = [ind_0 / col_max_0]
-
         # Auxiliary columns (last 3 when present): DI, LBO, Mayer bond order.
         # These are only present in qcmol mode with aux features enabled.
         if n_cols >= 16:
@@ -280,7 +194,6 @@ class NBOConsistencyLoss(torch.nn.Module):
                 col = matched_bp[:, c:c + 1].clamp(min=0.0)
                 cmax = col.max().clamp(min=self.eps)
                 indicators.append(col / cmax)
-
         if len(indicators) >= 2:
             stacked = torch.cat(indicators, dim=1)
             col_mean = stacked.mean(dim=1).clamp(min=0.01)
@@ -291,24 +204,21 @@ class NBOConsistencyLoss(torch.nn.Module):
             consensus = torch.ones_like(log_hij)
 
         return (consensus * per_bond_se).mean()
-
     def _born_sum_rule_loss(
         self,
         dd_pred: torch.Tensor,
         npa_charge: torch.Tensor,
         data: Any = None,
     ) -> torch.Tensor:
-        """Soft acoustic charge sum rule: sum_i Z*_i = Q_total I."""
+        """Empirical loss with the numerical NPA-charge sum as its target."""
         device = dd_pred.device
         eye3 = torch.eye(3, device=device, dtype=dd_pred.dtype)
         batch = getattr(data, "batch", None) if data is not None else None
-
         if batch is None:
             target = npa_charge.sum().to(dtype=dd_pred.dtype) * eye3
             denom = math.sqrt(max(int(dd_pred.size(0)), 1))
             residual = (dd_pred.sum(dim=0) - target) / denom
             return residual.pow(2).mean()
-
         batch = batch.to(device).long()
         num_graphs = int(batch.max().item()) + 1 if batch.numel() > 0 else 1
         sum_dd = torch.zeros(num_graphs, 3, 3, device=device, dtype=dd_pred.dtype)
@@ -319,40 +229,13 @@ class NBOConsistencyLoss(torch.nn.Module):
         target = q_sum[:, None, None] * eye3.unsqueeze(0)
         residual = (sum_dd - target) / counts.sqrt()[:, None, None]
         return residual.pow(2).mean()
-
     def _dedipole_consistency(
         self,
         dd_pred: torch.Tensor,
         nbo: Dict[str, torch.Tensor],
         data: Any = None,
     ) -> torch.Tensor:
-        """Acoustic sum rule for Born effective charges.
-
-        Physical law (EXACT):
-            sum_i Z*_i = Q_total × I
-
-        The sum of all atomic Born charge tensors must equal the total
-        molecular charge times the identity matrix.  This is the acoustic
-        sum rule — it follows from translational invariance of the dipole
-        and holds for ANY molecule regardless of composition or bonding.
-
-        Why ONLY the sum rule (no Frobenius norm power law)?
-          - ||Z*||_F ∝ |q|^b_q × delocal^b_d is a 3-parameter statistical
-            trend, not a physical law.  The same NPA charge produces Born
-            charges differing by 10× depending on element, hybridization,
-            and coordination (sp³ C vs sp² C=O vs sp² C=C).  Forcing the
-            model to match a crude power law destroys DFT accuracy.
-          - The sum rule is EXACT — it never conflicts with DFT, and it
-            enforces global charge conservation that helps OOD molecules.
-          - Bond-directional corrections are handled at INFERENCE time by
-            NBOGuidedCalibrator (GSC), where they cannot damage training.
-
-        Parameters
-        ----------
-        dd_pred : (N, 3, 3) predicted dipole derivative tensor
-        nbo : dict with 'atom_pred' (needs column 7 = NPA charge)
-        data : batch data with 'batch' tensor for batched molecules
-        """
+        """Apply the NPA-sum target without unit conversion."""
         atom_pred = nbo.get("atom_pred")
         if atom_pred is None:
             return torch.tensor(0.0, device=dd_pred.device)
@@ -360,7 +243,6 @@ class NBOConsistencyLoss(torch.nn.Module):
         device = dd_pred.device
         atom_pred = atom_pred.to(device)
         npa_charge = atom_pred[:, 7].clone()
-
         dd_mat = dd_pred.view(-1, 3, 3)
         loss = self._born_sum_rule_loss(dd_mat, npa_charge.detach(), data)
         return loss
@@ -371,11 +253,10 @@ class NBOConsistencyLoss(torch.nn.Module):
         nbo: Dict[str, torch.Tensor],
         data: Any,
     ) -> torch.Tensor:
-        """Enforce |∂α/∂R| ∝ delocalization_proxy^d."""
+        """Apply the empirical packed-row magnitude and electronic proxy loss."""
         atom_pred = nbo.get("atom_pred")
         bond_pred = nbo.get("bond_pred")
         atom_bond_local = nbo.get("atom_bond_local")
-
         if atom_pred is None:
             return torch.tensor(0.0, device=dp_pred.device)
 
@@ -383,7 +264,6 @@ class NBOConsistencyLoss(torch.nn.Module):
         atom_pred = atom_pred.to(device)
 
         delocal_proxy = atom_pred[:, 1].clamp(min=self.eps)
-
         if bond_pred is not None and atom_bond_local is not None and bond_pred.numel() > 0 and atom_bond_local.numel() > 0:
             bond_pred = bond_pred.to(device)
             atom_bond_local = atom_bond_local.to(device)
@@ -396,7 +276,6 @@ class NBOConsistencyLoss(torch.nn.Module):
             bond_order_sum.scatter_add_(0, src_b.long(), bd_occ)
             bond_order_sum.scatter_add_(0, dst_b.long(), bd_occ)
             delocal_proxy = (delocal_proxy + bond_order_sum).clamp(min=self.eps)
-
         dp_norm = dp_pred.norm(dim=-1).mean(dim=-1).clamp(min=self.eps)
 
         log_dp = torch.log(dp_norm)
